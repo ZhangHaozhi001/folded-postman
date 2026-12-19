@@ -57,7 +57,7 @@ const ROUTES=[
 ];
 const G={mode:'start',t:0,route:0,score:0,delivered:0,attempts:0,totalParcels:9,timeLeft:240,
   px:0,pz:0,alt:62,speed:34,pitch:0,bank:0,energy:78,heading:0,shake:0,flash:0,flashText:'',caption:'',
-  captionT:0,oneKey:false,paused:false,best:+(localStorage.getItem('folded-postman-best')||0),
+  captionT:0,oneKey:false,paused:false,best:(()=>{try{return Math.max(0,parseInt(localStorage.getItem('folded-postman-best')||'0',10)||0);}catch(e){return 0;}})(),
   parcel:null,carrying:true,weight:1.4,target:null,ring:null,particles:[],floaters:[],trail:[]};
 const wind={now:0,next:0,nextIn:9,dir:1,nextDir:-1,strength:4,nextStrength:8};
 const keys={};
@@ -66,19 +66,20 @@ function newWind(first){wind.dir=wind.nextDir;wind.strength=wind.nextStrength;wi
   wind.nextIn=first?11:9+rnd()*7;if(!first){caption('WIND SHIFT — gust '+(wind.dir>0?'→ east':'← west')+' '+wind.strength+' m/s');sfx.gust();}}
 function caption(s){G.caption=s;G.captionT=2.6;}
 function newTarget(){const kind=G.attempts%2===0?'boat':'train';
-  G.target={kind:kind,z:G.pz+640,x:0,phase:rnd()*TAU,span:kind==='boat'?34:28,speed:kind==='boat'?0.28:0.4,baseX:kind==='boat'?0:40};}
+  G.target={kind:kind,z:G.pz+640,x:0,phase:rnd()*TAU,span:kind==='boat'?14:10,speed:kind==='boat'?0.28:0.4,baseX:kind==='boat'?0:64};}
 function newRing(){G.ring={z:G.pz+420+rnd()*260,x:(rnd()*2-1)*55,alt:38+rnd()*55,passed:false};}
 function newParcel(){G.carrying=true;G.weight=Math.round((0.6+rnd()*2.6)*10)/10;}
 function reset(full){G.t=0;G.route=0;G.score=0;G.delivered=0;G.attempts=0;G.timeLeft=240;G.px=0;G.pz=0;G.alt=62;
   G.speed=34;G.pitch=0;G.bank=0;G.energy=78;G.heading=0;G.parcel=null;G.particles=[];G.floaters=[];G.trail=[];
+  G.paused=false;G.flash=0;G.shake=0;G.caption='';G.captionT=0;
   seed=(parseInt(params.get('seed')||'7',10)||7)>>>0;newParcel();newTarget();newRing();newWind(true);
   wind.dir=1;wind.strength=4;wind.now=4;if(full)G.mode='play';}
 reset(false);
-if(SHOT==='play'||SHOT==='drop'){G.mode='play';G.pz=1800;G.alt=58;G.speed=41;G.bank=-0.35;G.pitch=-0.12;G.score=1250;G.delivered=2;G.attempts=3;G.weight=2.8;G.route=0;
-  G.target={kind:'boat',z:G.pz+540,x:0,phase:0.2,span:34,speed:0.28,baseX:0};G.ring={z:G.pz+460,x:-22,alt:82,passed:false};wind.nextDir=-1;wind.nextStrength=8;wind.next=-8;wind.nextIn=6;
-  if(SHOT==='drop'){G.carrying=false;G.parcel={x:16,z:G.pz+270,alt:30,vx:2,vz:38,vy:-6};}
+if(SHOT==='play'||SHOT==='drop'){G.mode='play';G.pz=1800;G.alt=58;G.speed=41;G.bank=-0.35;G.pitch=-0.12;G.score=1250;G.delivered=2;G.attempts=3;G.weight=2.8;G.route=1;
+  G.target={kind:'boat',z:G.pz+840,x:0,phase:0.2,span:14,speed:0.28,baseX:0};G.ring={z:G.pz+600,x:-26,alt:86,passed:false};wind.nextDir=-1;wind.nextStrength=8;wind.next=-8;wind.nextIn=6;
+  if(SHOT==='drop'){G.carrying=false;G.parcel={x:6,z:G.pz+560,alt:24,vx:2,vz:24,vy:-6};}
   caption('FORECAST: gust ← west 8 m/s in 6s');}
-if(SHOT==='end'){G.mode='end';G.score=4860;G.delivered=7;G.attempts=9;G.route=2;}
+if(SHOT==='end'){G.mode='end';G.score=4860;G.delivered=7;G.attempts=9;G.route=2;G.carrying=false;G.best=Math.max(G.best,5120);}
 
 /* ---------- input ---------- */
 addEventListener('keydown',e=>{const k=e.key.toLowerCase();keys[k]=true;audio();
@@ -92,16 +93,21 @@ addEventListener('keydown',e=>{const k=e.key.toLowerCase();keys[k]=true;audio();
     if(G.target&&Math.abs((G.target.z-G.pz)-dropLead())<46&&G.carrying)dropParcel();}
 });
 addEventListener('keyup',e=>{keys[e.key.toLowerCase()]=false;});
-let touchDive=false;
+let touchDive=false;const mouse={bank:0,pitch:0,at:-99};
+cv.addEventListener('pointermove',e=>{const r=cv.getBoundingClientRect();
+  mouse.bank=clamp(((e.clientX-r.left)/r.width-0.5)*1.7,-0.9,0.9);
+  mouse.pitch=clamp((0.52-(e.clientY-r.top)/r.height)*1.15,-0.8,0.6);mouse.at=G.t;});
 cv.addEventListener('pointerdown',e=>{audio();const r=cv.getBoundingClientRect(),x=(e.clientX-r.left)/r.width;
   if(G.mode!=='play'){reset(true);return;}
+  if(G.paused)return;
   if(x>0.78&&e.clientY-r.top>r.height*0.62){dropParcel();return;}
   touchDive=true;if(G.oneKey&&G.target&&Math.abs((G.target.z-G.pz)-dropLead())<46&&G.carrying)dropParcel();});
 addEventListener('pointerup',()=>touchDive=false);
 
 /* ---------- core mechanics ---------- */
 function dropLead(){/* metres the parcel travels forward while it falls: the drop-window guide */
-  const tFall=Math.sqrt(2*Math.max(4,G.alt)/13);return G.speed*0.6*tFall;}
+  const g=11+G.weight*1.1,h=Math.max(4,G.alt-2);
+  const tFall=(-2+Math.sqrt(4+2*g*h))/g;return G.speed*0.6*tFall;}
 function dropParcel(){if(!G.carrying||G.parcel||G.mode!=='play')return;
   G.carrying=false;G.parcel={x:G.px,z:G.pz+6,alt:G.alt-2,vx:G.bank*10,vz:G.speed*0.6,vy:-2};
   caption('PARCEL AWAY — '+G.weight.toFixed(1)+' kg');sfx.drop();}
@@ -110,10 +116,12 @@ function finishAttempt(points,label,hit){G.score+=points;G.attempts++;if(hit)G.d
   caption(label);G.parcel=null;
   if(G.attempts>=G.totalParcels){endGame();return;}
   newParcel();newTarget();}
-function endGame(){G.mode='end';if(G.score>G.best){G.best=G.score;localStorage.setItem('folded-postman-best',String(G.best));}}
+function endGame(){G.mode='end';G.flash=0;G.shake=0;if(G.score>G.best){G.best=G.score;try{localStorage.setItem('folded-postman-best',String(G.best));}catch(e){}}}
 function burst(x,y,n,col){for(let i=0;i<n;i++)G.particles.push({x:x,y:y,vx:(rnd()*2-1)*160,vy:-rnd()*180-30,t:0.9+rnd()*0.6,col:col,s:3+rnd()*5});}
 
-function update(dt){G.t+=dt;
+function update(dt){if(G.mode==='play'&&G.paused)return;
+  if(G.flash>0)G.flash-=dt;if(G.shake>0)G.shake-=dt;
+  G.t+=dt;
   if(G.captionT>0)G.captionT-=dt;
   G.particles=G.particles.filter(p=>(p.t-=dt)>0);for(const p of G.particles){p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=420*dt;}
   G.floaters=G.floaters.filter(f=>(f.t-=dt)>0);for(const f of G.floaters)f.y-=26*dt;
@@ -127,7 +135,9 @@ function update(dt){G.t+=dt;
   let bankIn=(keys['arrowright']||keys['d']?1:0)-(keys['arrowleft']||keys['a']?1:0);
   if(G.oneKey&&G.target){const want=clamp((G.target.x-G.px)/60,-0.7,0.7);bankIn=clamp(want-G.bank,-1,1)*1.6;}
   G.bank=lerp(G.bank,bankIn*0.85,1-Math.pow(0.0018,dt));
-  const pitchIn=(climb?0.55:0)-(dive?0.8:0);
+  let pitchIn=(climb?0.55:0)-(dive?0.8:0);
+  if(G.oneKey&&!dive)pitchIn=0.42; /* one-key: hold to dive, release to climb */
+  if(!G.oneKey&&G.t-mouse.at<3&&!climb&&!dive&&bankIn===0){bankIn=mouse.bank;pitchIn=mouse.pitch;}
   G.pitch=lerp(G.pitch,pitchIn,1-Math.pow(0.002,dt));
   /* weight physics: heavy parcel = faster sink, fiercer dive, lazier climb */
   const load=G.carrying?G.weight:0.2;
@@ -135,6 +145,7 @@ function update(dt){G.t+=dt;
   const diveBoost=dive?(7+load*4.6):0;
   G.speed=clamp(G.speed+(diveBoost-(climb?9:0)-Math.max(0,G.speed-36)*0.55)*dt,17,74);
   G.alt+=(G.pitch*G.speed*0.62-sink+(G.speed>46?2.4:0))*dt;
+  if(G.alt>145)G.alt=145+(G.alt-145)*Math.pow(0.02,dt); /* soft ceiling */
   G.energy=clamp(G.energy+((dive?7:0)-(climb?5:0)-1.1)*dt,0,100);
   if(G.energy<=0){G.alt-=9*dt;if(Math.floor(G.t*2)!==Math.floor((G.t-dt)*2))caption('▲ LOW ENERGY — dive or take a cloud ring');}
   G.px=clamp(G.px+(G.bank*G.speed*0.85+wind.now*0.55)*dt,-150,150);
@@ -146,18 +157,19 @@ function update(dt){G.t+=dt;
     caption('▲ CRUMPLED LANDING — relaunched, −150');sfx.crash();burst(W/2,H-190,26,'#ffffff');}
   /* moving target */
   const tg=G.target;
-  if(tg){tg.x=tg.baseX+Math.sin(G.t*tg.speed+tg.phase)*tg.span;
+  if(tg){tg.x=(tg.kind==='boat'?riverX(tg.z):tg.baseX)+Math.sin(G.t*tg.speed+tg.phase)*tg.span;
     if(tg.z-G.pz<-40&&G.carrying){finishAttempt(0,'MISSED THE '+(tg.kind==='boat'?'BOAT':'TRAIN'),false);sfx.miss();}}
   /* cloud ring: auxiliary energy only */
   const rg=G.ring;
   if(rg&&!rg.passed&&rg.z-G.pz<0){rg.passed=true;
     const d=Math.hypot(G.px-rg.x,G.alt-rg.alt);
-    if(d<26){G.energy=clamp(G.energy+34,0,100);G.score+=60;caption('○ CLOUD RING — energy +34');sfx.ring();
-      G.floaters.push({text:'○ +60 ENERGY',x:W/2,y:330,t:1.6,big:false});burst(W/2,330,18,'#bfe9ff');}
+    if(d<26){G.energy=clamp(G.energy+34,0,100);caption('○ CLOUD RING — energy +34');sfx.ring();
+      G.floaters.push({text:'○ ENERGY +34',x:W/2,y:330,t:1.6,big:false});burst(W/2,330,18,'#bfe9ff');}
     newRing();}
   /* parcel flight: gravity + wind drift, judged against the moving target */
   const pc=G.parcel;
-  if(pc){pc.vy-=13*dt;pc.alt+=pc.vy*dt;pc.z+=pc.vz*dt;pc.x+=(pc.vx+wind.now*1.15)*dt;
+  if(pc){pc.vy-=(11+G.weight*1.1)*dt;pc.alt+=pc.vy*dt;pc.z+=pc.vz*dt;
+    pc.x+=(pc.vx+wind.now*1.15/(0.7+G.weight*0.35))*dt; /* heavy parcels drift less */
     if(pc.alt<=0){const d=tg?Math.hypot(pc.x-tg.x,(pc.z-tg.z)*0.8):999;
       const p=project(pc.x,pc.z,0);
       if(d<=9){finishAttempt(1000,'◆ BULLSEYE DROP',true);sfx.bull();burst(p.x,p.y,42,'#ffd166');G.flash=0.35;G.flashText='◆ BULLSEYE!';}
@@ -165,12 +177,10 @@ function update(dt){G.t+=dt;
       else if(d<=38){finishAttempt(450,'◆ DELIVERED',true);sfx.good();burst(p.x,p.y,20,'#8ce8c3');}
       else if(d<=65){finishAttempt(180,'NEAR MISS',false);sfx.miss();}
       else{finishAttempt(0,'SPLASH — parcel lost',false);sfx.miss();burst(p.x,p.y,16,'#a8dcf2');}}}
-  if(G.flash>0)G.flash-=dt;
-  if(G.shake>0)G.shake-=dt;
 }
 
 /* ---------- projection & drawing ---------- */
-function project(x,z,alt){const rz=z-G.pz;const s=980/(rz+70);
+function project(x,z,alt){const rz=z-G.pz;const s=980/Math.max(28,rz+70);
   return{x:W/2+(x-G.px)*s*2.1,y:HORIZON+(G.alt-(alt||0))*s*1.55,s:s,rz:rz};}
 function poly(pts,col){ctx.fillStyle=col;ctx.beginPath();ctx.moveTo(pts[0].x,pts[0].y);
   for(let i=1;i<pts.length;i++)ctx.lineTo(pts[i].x,pts[i].y);ctx.closePath();ctx.fill();}
@@ -283,7 +293,7 @@ function drawRing(){const rg=G.ring;if(!rg)return;const p=project(rg.x,rg.z,rg.a
   ctx.strokeStyle='rgba(120,210,255,0.8)';ctx.lineWidth=Math.max(2,2.4*p.s);
   ctx.beginPath();ctx.arc(p.x,p.y,r*0.82,0,TAU);ctx.stroke();
   text('○ energy',p.x,p.y+r+16,15,'#eaf7ff','center',true);}
-function drawParcel(){const pc=G.parcel;if(!pc)return;const p=project(pc.x,pc.z,pc.alt);const s=clamp(p.s*2.1,0.45,2.6);
+function drawParcel(){const pc=G.parcel;if(!pc)return;const p=project(pc.x,pc.z,pc.alt);if(p.rz<-24)return;const s=clamp(p.s*1.5,0.4,1.9);
   /* landing shadow: a cross, so the fall point reads without colour */
   const g=project(pc.x,pc.z,0);ctx.strokeStyle='rgba(20,40,20,0.75)';ctx.lineWidth=3;
   ctx.beginPath();ctx.moveTo(g.x-11,g.y-4);ctx.lineTo(g.x+11,g.y+4);ctx.moveTo(g.x+11,g.y-4);ctx.lineTo(g.x-11,g.y+4);ctx.stroke();
@@ -299,7 +309,7 @@ function drawPlane(){const bob=Math.sin(G.t*2.2)*5,cx=W/2+G.bank*46,cy=468+bob-G
     if(i===0)ctx.moveTo(cx,cy+16);else ctx.lineTo(lerp(cx,p.x,0.55),lerp(cy+16,y,0.55));});ctx.stroke();
   ctx.save();ctx.translate(cx,cy);ctx.rotate(G.bank*0.62);ctx.scale(1,1-G.pitch*0.16);
   /* shadow blob */
-  ctx.fillStyle='rgba(20,50,30,0.28)';ctx.beginPath();ctx.ellipse(6,118-G.alt*0.35,86,15,0,0,TAU);ctx.fill();
+  ctx.fillStyle='rgba(20,50,30,0.28)';ctx.beginPath();ctx.ellipse(6,clamp(118-G.alt*0.35,26,118),86,15,0,0,TAU);ctx.fill();
   /* folded paper plane, chase view: two swept wings, keel, red airmail stripe, parcel underneath */
   const wing=(pts,col)=>{ctx.fillStyle=col;ctx.beginPath();ctx.moveTo(pts[0][0],pts[0][1]);
     for(let i=1;i<pts.length;i++)ctx.lineTo(pts[i][0],pts[i][1]);ctx.closePath();ctx.fill();
@@ -340,7 +350,7 @@ function drawHUD(){const R=ROUTES[G.route];
   ctx.fillStyle='#69a95c';ctx.fillRect(-18,G.pitch*12,36,18);ctx.restore();
   ctx.strokeStyle='#ffd166';ctx.beginPath();ctx.moveTo(hx-11,hy);ctx.lineTo(hx+11,hy);ctx.stroke();
   /* energy bar with shape ticks */
-  text('ENERGY',W-330,106,14,'#8fd4ff','left',true);
+  text('ENERGY '+Math.round(G.energy),W-330,106,14,'#8fd4ff','left',true);
   rr(W-330,116,190,13,6);ctx.fillStyle='rgba(255,255,255,0.22)';ctx.fill();
   rr(W-330,116,190*G.energy/100,13,6);ctx.fillStyle=G.energy<25?'#ff9d5c':'#8ce8c3';ctx.fill();
   /* wind forecast panel: now + next gust, arrows and words */
@@ -357,47 +367,50 @@ function drawHUD(){const R=ROUTES[G.route];
   text('X DROP · SPACE dive · arrows bank/climb',W-330,192,15,'#bfe9ff');
   /* drop-window guide: predicted landing lead vs the moving target */
   if(G.carrying&&G.target){const dist=G.target.z-G.pz,diff=dist-dropLead();
-    const msg=Math.abs(diff)<26?'◆ DROP NOW!':diff>0?'◆ drop in '+Math.round(diff)+' m':'◆ too late — circle back';
+    const msg=Math.abs(diff)<26?'◆ DROP NOW!':diff>0?'◆ drop in '+Math.round(diff)+' m':'◆ too late — parcel wasted';
     panel(W/2-170,58,340,40);text(msg,W/2,79,20,Math.abs(diff)<26?'#8ce8c3':'#ffd166','center',true);}
   /* timer */
   const mm=Math.floor(G.timeLeft/60),ss=String(Math.floor(G.timeLeft%60)).padStart(2,'0');
   text(mm+':'+ss,W/2,44,30,G.timeLeft<30?'#ff9d5c':'#ffffff','center',true);
   /* caption: visual twin of every sound cue */
-  if(G.captionT>0&&G.caption){const w=ctx.measureText(G.caption).width;
-    panel(W/2-330,H-64,660,44);text(G.caption,W/2,H-42,20,'#ffffff','center',true);}
+  drawCaption();
   if(G.paused){panel(W/2-220,300,440,90);text('PAUSED — press P',W/2,345,30,'#fff','center',true);}
 }
-function drawStart(){const R=ROUTES[0];drawSky(R);drawGround(R);
-  G.target={kind:'boat',z:G.pz+330,x:18,phase:1,span:46,speed:0.35,baseX:0};drawTarget();drawRing();drawPlane();
-  panel(240,86,800,470);
-  text('FOLDED POSTMAN',W/2,150,58,'#ffd166','center',true);
-  text('A paper-plane airmail flight over the river valley',W/2,196,22,'#bfe9ff','center');
+function drawCaption(){if(G.captionT<=0||!G.caption)return;
+  ctx.font='bold 20px Verdana,Geneva,sans-serif';
+  const w=Math.min(900,ctx.measureText(G.caption).width+56);
+  panel(W/2-w/2,H-64,w,44);text(G.caption,W/2,H-42,20,'#ffffff','center',true);}
+function drawStart(){const R=ROUTES[0];drawSky(R);drawGround(R);drawPlane();
+  panel(240,54,800,392);
+  text('FOLDED POSTMAN',W/2,112,54,'#ffd166','center',true);
+  text('A paper-plane airmail flight over the river valley',W/2,154,22,'#bfe9ff','center');
   const lines=['◆  Drop each parcel onto the moving mail boat or train — accuracy pays.',
     '⚖  Parcel weight matters: heavy sinks fast and dives hard; light floats far.',
     '→  Read the wind forecast: the next gust is announced before it hits.',
     '○  Cloud rings only refill energy. They are not the score.',
     '← → bank · ↑ climb · SPACE dive · X drop · P pause · M mute'];
-  lines.forEach((l,i)=>text(l,W/2,252+i*40,20,'#ffffff','center'));
-  text('ENTER — fly (keyboard + mouse)      1 — one-key mode (Space / touch only)',W/2,478,21,'#8ce8c3','center',true);
-  text('9 parcels · 3 routes · 4 minutes · best '+G.best,W/2,516,18,'#bfe9ff','center');
+  lines.forEach((l,i)=>text(l,W/2,204+i*36,20,'#ffffff','center'));
+  text('ENTER — fly (keyboard + mouse)      1 — one-key mode (Space / touch only)',W/2,398,21,'#8ce8c3','center',true);
+  text('9 parcels · 3 routes · 4 minutes · best '+G.best,W/2,428,18,'#bfe9ff','center');
 }
 function drawEnd(){const R=ROUTES[2];drawSky(R);drawGround(R);drawPlane();
   const grade=G.score>=5200?'S':G.score>=4000?'A':G.score>=2600?'B':G.score>=1400?'C':'D';
-  panel(320,110,640,470);
-  text('ROUTE COMPLETE',W/2,176,44,'#ffd166','center',true);
-  text('GRADE  '+grade,W/2,252,64,'#ffffff','center',true);
-  text('Score '+G.score+'   ·   ◆ '+G.delivered+' of 9 delivered',W/2,330,26,'#bfe9ff','center',true);
-  text('Best score '+G.best,W/2,376,21,'#ffffff','center');
+  panel(320,64,640,392);
+  text('ROUTE COMPLETE',W/2,124,44,'#ffd166','center',true);
+  text('GRADE  '+grade,W/2,196,64,'#ffffff','center',true);
+  text('Score '+G.score+'   ·   ◆ '+G.delivered+' of 9 delivered',W/2,266,26,'#bfe9ff','center',true);
+  text('Best score '+G.best,W/2,308,21,'#ffffff','center');
   text(G.delivered>=7?'The valley mail has never flown so true.':
     G.delivered>=4?'A respectable round — mind the forecast and fly again.':
-    'The river kept a few parcels. Watch the weight tag and retry.',W/2,428,20,'#ffffff','center');
-  text('ENTER — fly the route again',W/2,500,23,'#8ce8c3','center',true);
+    'The river kept a few parcels. Watch the weight tag and retry.',W/2,352,20,'#ffffff','center');
+  text('ENTER — fly the route again',W/2,412,23,'#8ce8c3','center',true);
 }
 function draw(){ctx.save();
   if(G.shake>0)ctx.translate((rnd()*2-1)*9*G.shake,(rnd()*2-1)*7*G.shake);
   if(G.mode==='start')drawStart();
   else if(G.mode==='end')drawEnd();
   else{const R=ROUTES[G.route];drawSky(R);drawGround(R);drawRing();drawTarget();drawParcel();drawPlane();drawHUD();}
+  if(G.mode!=='play')drawCaption();
   for(const p of G.particles){ctx.globalAlpha=clamp(p.t,0,1);ctx.fillStyle=p.col;
     ctx.fillRect(p.x-p.s/2,p.y-p.s/2,p.s,p.s*0.7);}
   ctx.globalAlpha=1;
@@ -407,13 +420,15 @@ function draw(){ctx.save();
   ctx.restore();
 }
 let last=performance.now();
-function frame(now){const dt=Math.min(0.05,(now-last)/1000);last=now;update(dt);draw();requestAnimationFrame(frame);}
+function frame(now){const dt=Math.min(0.05,(now-last)/1000);last=now;
+  if(!SHOT)update(dt);draw();requestAnimationFrame(frame);}
 requestAnimationFrame(frame);
 /* tiny test hook for headless checks (no network, no effect on play) */
 window.__foldedPostman={state:()=>({mode:G.mode,score:G.score,attempts:G.attempts,delivered:G.delivered,
   alt:Math.round(G.alt),speed:Math.round(G.speed),weight:G.weight,carrying:G.carrying,
   targetDist:G.target?Math.round(G.target.z-G.pz):null,lead:Math.round(dropLead())}),
-  start:()=>reset(true),drop:()=>dropParcel(),step:(dt)=>{update(dt||1/60);draw();}};
+  start:(oneKey)=>{G.oneKey=!!oneKey;reset(true);},drop:()=>dropParcel(),
+  step:(dt)=>{update(dt||1/60);draw();}};
 </script>
 </body>
 </html>
