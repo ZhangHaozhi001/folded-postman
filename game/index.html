@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Folded Postman — a paper-plane airmail flight</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b1d33;height:100%;overflow:hidden;font-family:Verdana,Geneva,sans-serif}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(120% 120% at 50% 0%,#173a5e 0%,#0b1d33 70%)}
+  canvas{display:block;max-width:100vw;max-height:100vh;box-shadow:0 18px 60px rgba(0,0,0,.55);border-radius:10px;background:#87c5e8}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720" aria-label="Folded Postman flight game canvas"></canvas></div>
+<script>
+"use strict";
+/* Folded Postman — original paper-plane airmail game.
+   Chase view over a river valley. Three signature systems:
+   1) Parcel weight: a heavy parcel sinks faster and dives harder; dropping it lightens the plane.
+   2) Wind forecast: the panel always shows the current wind and the next gust before it arrives.
+   3) Moving-target airdrop: parcels are dropped onto a moving boat or train, scored by landing accuracy.
+   Cloud rings only refill energy; they are never the main score.
+   Accessibility: targets are diamonds, hazards are triangles, rings are circles (never colour alone);
+   every important sound also flashes a caption; one-key mode flies and drops with Space/touch alone. */
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+const W=1280,H=720,HORIZON=300;
+const params=new URLSearchParams(location.search);
+const SHOT=params.get('shot')||'';
+let seed=(parseInt(params.get('seed')||'7',10)||7)>>>0;
+function rnd(){seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;}
+function hash(n){let x=Math.sin(n*127.1+311.7)*43758.5453;return x-Math.floor(x);}
+const clamp=(v,a,b)=>v<a?a:v>b?b:v, lerp=(a,b,t)=>a+(b-a)*t;
+const TAU=Math.PI*2;
+
+/* ---------- audio: tiny WebAudio synth, every cue also shown as a caption ---------- */
+let AC=null,muted=false;
+function audio(){if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)();}catch(e){AC=null;}}if(AC&&AC.state==='suspended')AC.resume();}
+function tone(f0,f1,dur,type,vol){if(muted||!AC)return;const t=AC.currentTime,o=AC.createOscillator(),g=AC.createGain();
+  o.type=type||'sine';o.frequency.setValueAtTime(f0,t);o.frequency.exponentialRampToValueAtTime(Math.max(30,f1),t+dur);
+  g.gain.setValueAtTime(vol||0.12,t);g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  o.connect(g);g.connect(AC.destination);o.start(t);o.stop(t+dur+0.02);}
+const sfx={
+  drop(){tone(700,180,0.45,'sine',0.10);},
+  bull(){tone(880,880,0.14,'triangle',0.16);setTimeout(()=>tone(1318,1318,0.22,'triangle',0.16),110);},
+  good(){tone(659,988,0.2,'triangle',0.14);},
+  miss(){tone(220,110,0.35,'sawtooth',0.07);},
+  ring(){tone(1046,1568,0.25,'sine',0.12);},
+  gust(){tone(300,520,0.5,'sine',0.06);},
+  crash(){tone(160,50,0.5,'square',0.12);}
+};
+
+/* ---------- game state ---------- */
+const ROUTES=[
+ {name:'Route 1 · Dawn River', sky:['#2e6fb7','#9fd3ef','#f7d9a0'], sun:'#ffd97a', hill:'#3f7d5a', hill2:'#2c5d43', field:['#69a95c','#5b9a52','#7ab56a','#4f8c4c']},
+ {name:'Route 2 · Cloud Market', sky:['#3a7bd5','#a8dcf2','#ffe9bb'], sun:'#fff0a8', hill:'#4a8a63', hill2:'#35684c', field:['#74b364','#63a257','#83bd70','#579551']},
+ {name:'Route 3 · Amber Valley', sky:['#5b5fa6','#e8a37c','#ffd9a0'], sun:'#ffb35c', hill:'#5d7a52', hill2:'#42593e', field:['#8aa653','#79964a','#97b25e','#6b8a44']}
+];
+const G={mode:'start',t:0,route:0,score:0,delivered:0,attempts:0,totalParcels:9,timeLeft:240,
+  px:0,pz:0,alt:62,speed:34,pitch:0,bank:0,energy:78,heading:0,shake:0,flash:0,flashText:'',caption:'',
+  captionT:0,oneKey:false,paused:false,best:+(localStorage.getItem('folded-postman-best')||0),
+  parcel:null,carrying:true,weight:1.4,target:null,ring:null,particles:[],floaters:[],trail:[]};
+const wind={now:0,next:0,nextIn:9,dir:1,nextDir:-1,strength:4,nextStrength:8};
+const keys={};
+function newWind(first){wind.dir=wind.nextDir;wind.strength=wind.nextStrength;wind.now=wind.dir*wind.strength;
+  wind.nextDir=rnd()<0.5?-1:1;wind.nextStrength=2+Math.floor(rnd()*9);wind.next=wind.nextDir*wind.nextStrength;
+  wind.nextIn=first?11:9+rnd()*7;if(!first){caption('WIND SHIFT — gust '+(wind.dir>0?'→ east':'← west')+' '+wind.strength+' m/s');sfx.gust();}}
+function caption(s){G.caption=s;G.captionT=2.6;}
+function newTarget(){const kind=G.attempts%2===0?'boat':'train';
+  G.target={kind:kind,z:G.pz+640,x:0,phase:rnd()*TAU,span:kind==='boat'?34:28,speed:kind==='boat'?0.28:0.4,baseX:kind==='boat'?0:40};}
+function newRing(){G.ring={z:G.pz+420+rnd()*260,x:(rnd()*2-1)*55,alt:38+rnd()*55,passed:false};}
+function newParcel(){G.carrying=true;G.weight=Math.round((0.6+rnd()*2.6)*10)/10;}
+function reset(full){G.t=0;G.route=0;G.score=0;G.delivered=0;G.attempts=0;G.timeLeft=240;G.px=0;G.pz=0;G.alt=62;
+  G.speed=34;G.pitch=0;G.bank=0;G.energy=78;G.heading=0;G.parcel=null;G.particles=[];G.floaters=[];G.trail=[];
+  seed=(parseInt(params.get('seed')||'7',10)||7)>>>0;newParcel();newTarget();newRing();newWind(true);
+  wind.dir=1;wind.strength=4;wind.now=4;if(full)G.mode='play';}
+reset(false);
+if(SHOT==='play'||SHOT==='drop'){G.mode='play';G.pz=1800;G.alt=58;G.speed=41;G.bank=-0.35;G.pitch=-0.12;G.score=1250;G.delivered=2;G.attempts=3;G.weight=2.8;G.route=0;
+  G.target={kind:'boat',z:G.pz+540,x:0,phase:0.2,span:34,speed:0.28,baseX:0};G.ring={z:G.pz+460,x:-22,alt:82,passed:false};wind.nextDir=-1;wind.nextStrength=8;wind.next=-8;wind.nextIn=6;
+  if(SHOT==='drop'){G.carrying=false;G.parcel={x:16,z:G.pz+270,alt:30,vx:2,vz:38,vy:-6};}
+  caption('FORECAST: gust ← west 8 m/s in 6s');}
+if(SHOT==='end'){G.mode='end';G.score=4860;G.delivered=7;G.attempts=9;G.route=2;}
+
+/* ---------- input ---------- */
+addEventListener('keydown',e=>{const k=e.key.toLowerCase();keys[k]=true;audio();
+  if([' ','arrowup','arrowdown','arrowleft','arrowright'].includes(k))e.preventDefault();
+  if(k==='enter'&&(G.mode==='start'||G.mode==='end'))reset(true);
+  if(k==='1'&&G.mode==='start'){G.oneKey=true;reset(true);}
+  if(k==='p'&&G.mode==='play')G.paused=!G.paused;
+  if(k==='m'){muted=!muted;caption(muted?'SOUND OFF (captions stay on)':'SOUND ON');}
+  if((k==='x'||k==='f')&&G.mode==='play'&&!G.paused)dropParcel();
+  if(k===' '&&G.oneKey&&G.mode==='play'&&!G.paused){/* one-key: tap drops in the drop window, hold dives */
+    if(G.target&&Math.abs((G.target.z-G.pz)-dropLead())<46&&G.carrying)dropParcel();}
+});
+addEventListener('keyup',e=>{keys[e.key.toLowerCase()]=false;});
+let touchDive=false;
+cv.addEventListener('pointerdown',e=>{audio();const r=cv.getBoundingClientRect(),x=(e.clientX-r.left)/r.width;
+  if(G.mode!=='play'){reset(true);return;}
+  if(x>0.78&&e.clientY-r.top>r.height*0.62){dropParcel();return;}
+  touchDive=true;if(G.oneKey&&G.target&&Math.abs((G.target.z-G.pz)-dropLead())<46&&G.carrying)dropParcel();});
+addEventListener('pointerup',()=>touchDive=false);
+
+/* ---------- core mechanics ---------- */
+function dropLead(){/* metres the parcel travels forward while it falls: the drop-window guide */
+  const tFall=Math.sqrt(2*Math.max(4,G.alt)/13);return G.speed*0.6*tFall;}
+function dropParcel(){if(!G.carrying||G.parcel||G.mode!=='play')return;
+  G.carrying=false;G.parcel={x:G.px,z:G.pz+6,alt:G.alt-2,vx:G.bank*10,vz:G.speed*0.6,vy:-2};
+  caption('PARCEL AWAY — '+G.weight.toFixed(1)+' kg');sfx.drop();}
+function finishAttempt(points,label,hit){G.score+=points;G.attempts++;if(hit)G.delivered++;
+  G.route=Math.min(2,Math.floor(G.attempts/3));G.floaters.push({text:label+'  +'+points,x:W/2,y:250,t:2.2,big:true});
+  caption(label);G.parcel=null;
+  if(G.attempts>=G.totalParcels){endGame();return;}
+  newParcel();newTarget();}
+function endGame(){G.mode='end';if(G.score>G.best){G.best=G.score;localStorage.setItem('folded-postman-best',String(G.best));}}
+function burst(x,y,n,col){for(let i=0;i<n;i++)G.particles.push({x:x,y:y,vx:(rnd()*2-1)*160,vy:-rnd()*180-30,t:0.9+rnd()*0.6,col:col,s:3+rnd()*5});}
+
+function update(dt){G.t+=dt;
+  if(G.captionT>0)G.captionT-=dt;
+  G.particles=G.particles.filter(p=>(p.t-=dt)>0);for(const p of G.particles){p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=420*dt;}
+  G.floaters=G.floaters.filter(f=>(f.t-=dt)>0);for(const f of G.floaters)f.y-=26*dt;
+  if(G.mode!=='play'||G.paused)return;
+  G.timeLeft-=dt;if(G.timeLeft<=0){G.timeLeft=0;endGame();return;}
+  /* wind forecast clock: the next gust is announced before it lands */
+  wind.nextIn-=dt;if(wind.nextIn<=0)newWind(false);
+  /* steering */
+  const dive=keys[' ']||keys['arrowdown']||keys['s']||touchDive;
+  const climb=keys['arrowup']||keys['w'];
+  let bankIn=(keys['arrowright']||keys['d']?1:0)-(keys['arrowleft']||keys['a']?1:0);
+  if(G.oneKey&&G.target){const want=clamp((G.target.x-G.px)/60,-0.7,0.7);bankIn=clamp(want-G.bank,-1,1)*1.6;}
+  G.bank=lerp(G.bank,bankIn*0.85,1-Math.pow(0.0018,dt));
+  const pitchIn=(climb?0.55:0)-(dive?0.8:0);
+  G.pitch=lerp(G.pitch,pitchIn,1-Math.pow(0.002,dt));
+  /* weight physics: heavy parcel = faster sink, fiercer dive, lazier climb */
+  const load=G.carrying?G.weight:0.2;
+  const sink=1.3+load*1.05-Math.max(0,G.speed-30)*0.07;
+  const diveBoost=dive?(7+load*4.6):0;
+  G.speed=clamp(G.speed+(diveBoost-(climb?9:0)-Math.max(0,G.speed-36)*0.55)*dt,17,74);
+  G.alt+=(G.pitch*G.speed*0.62-sink+(G.speed>46?2.4:0))*dt;
+  G.energy=clamp(G.energy+((dive?7:0)-(climb?5:0)-1.1)*dt,0,100);
+  if(G.energy<=0){G.alt-=9*dt;if(Math.floor(G.t*2)!==Math.floor((G.t-dt)*2))caption('▲ LOW ENERGY — dive or take a cloud ring');}
+  G.px=clamp(G.px+(G.bank*G.speed*0.85+wind.now*0.55)*dt,-150,150);
+  G.pz+=G.speed*dt;
+  G.heading=(G.bank*38+wind.now*1.4+360)%360;
+  G.trail.push({x:G.px,alt:G.alt,z:G.pz});if(G.trail.length>26)G.trail.shift();
+  /* ground strike */
+  if(G.alt<=3){G.alt=26;G.speed=30;G.energy=Math.max(18,G.energy-22);G.score=Math.max(0,G.score-150);G.shake=0.5;
+    caption('▲ CRUMPLED LANDING — relaunched, −150');sfx.crash();burst(W/2,H-190,26,'#ffffff');}
+  /* moving target */
+  const tg=G.target;
+  if(tg){tg.x=tg.baseX+Math.sin(G.t*tg.speed+tg.phase)*tg.span;
+    if(tg.z-G.pz<-40&&G.carrying){finishAttempt(0,'MISSED THE '+(tg.kind==='boat'?'BOAT':'TRAIN'),false);sfx.miss();}}
+  /* cloud ring: auxiliary energy only */
+  const rg=G.ring;
+  if(rg&&!rg.passed&&rg.z-G.pz<0){rg.passed=true;
+    const d=Math.hypot(G.px-rg.x,G.alt-rg.alt);
+    if(d<26){G.energy=clamp(G.energy+34,0,100);G.score+=60;caption('○ CLOUD RING — energy +34');sfx.ring();
+      G.floaters.push({text:'○ +60 ENERGY',x:W/2,y:330,t:1.6,big:false});burst(W/2,330,18,'#bfe9ff');}
+    newRing();}
+  /* parcel flight: gravity + wind drift, judged against the moving target */
+  const pc=G.parcel;
+  if(pc){pc.vy-=13*dt;pc.alt+=pc.vy*dt;pc.z+=pc.vz*dt;pc.x+=(pc.vx+wind.now*1.15)*dt;
+    if(pc.alt<=0){const d=tg?Math.hypot(pc.x-tg.x,(pc.z-tg.z)*0.8):999;
+      const p=project(pc.x,pc.z,0);
+      if(d<=9){finishAttempt(1000,'◆ BULLSEYE DROP',true);sfx.bull();burst(p.x,p.y,42,'#ffd166');G.flash=0.35;G.flashText='◆ BULLSEYE!';}
+      else if(d<=20){finishAttempt(700,'◆ GREAT DROP',true);sfx.good();burst(p.x,p.y,28,'#8ce8c3');}
+      else if(d<=38){finishAttempt(450,'◆ DELIVERED',true);sfx.good();burst(p.x,p.y,20,'#8ce8c3');}
+      else if(d<=65){finishAttempt(180,'NEAR MISS',false);sfx.miss();}
+      else{finishAttempt(0,'SPLASH — parcel lost',false);sfx.miss();burst(p.x,p.y,16,'#a8dcf2');}}}
+  if(G.flash>0)G.flash-=dt;
+  if(G.shake>0)G.shake-=dt;
+}
+
+/* ---------- projection & drawing ---------- */
+function project(x,z,alt){const rz=z-G.pz;const s=980/(rz+70);
+  return{x:W/2+(x-G.px)*s*2.1,y:HORIZON+(G.alt-(alt||0))*s*1.55,s:s,rz:rz};}
+function poly(pts,col){ctx.fillStyle=col;ctx.beginPath();ctx.moveTo(pts[0].x,pts[0].y);
+  for(let i=1;i<pts.length;i++)ctx.lineTo(pts[i].x,pts[i].y);ctx.closePath();ctx.fill();}
+function rr(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function panel(x,y,w,h){rr(x,y,w,h,12);ctx.fillStyle='rgba(8,28,48,0.78)';ctx.fill();
+  ctx.strokeStyle='rgba(160,220,255,0.55)';ctx.lineWidth=2;ctx.stroke();}
+function text(s,x,y,size,col,align,bold){ctx.font=(bold?'bold ':'')+size+'px Verdana,Geneva,sans-serif';
+  ctx.textAlign=align||'left';ctx.textBaseline='middle';ctx.fillStyle=col||'#fff';ctx.fillText(s,x,y);}
+
+function drawSky(R){const g=ctx.createLinearGradient(0,0,0,HORIZON+90);
+  g.addColorStop(0,R.sky[0]);g.addColorStop(0.65,R.sky[1]);g.addColorStop(1,R.sky[2]);
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  /* sun with glow */
+  const sx=W*0.78-G.bank*40,sy=118;
+  const sg=ctx.createRadialGradient(sx,sy,8,sx,sy,150);sg.addColorStop(0,'rgba(255,240,190,0.95)');
+  sg.addColorStop(0.25,'rgba(255,220,140,0.55)');sg.addColorStop(1,'rgba(255,220,140,0)');
+  ctx.fillStyle=sg;ctx.fillRect(sx-160,sy-160,320,320);
+  ctx.fillStyle=R.sun;ctx.beginPath();ctx.arc(sx,sy,34,0,TAU);ctx.fill();
+  /* mountain ridges, parallax with bank */
+  for(const[base,amp,col,ph]of[[HORIZON+6,86,R.hill2,0],[HORIZON+26,58,R.hill,2.1]]){
+    ctx.fillStyle=col;ctx.beginPath();ctx.moveTo(0,base);
+    for(let x=0;x<=W;x+=32){const y=base-amp*(0.45+0.55*Math.abs(Math.sin(x*0.004+ph+G.pz*0.00012)))-hash(Math.floor(x/32)+ph*10)*16;
+      ctx.lineTo(x-G.bank*18,y);}
+    ctx.lineTo(W,base+4);ctx.lineTo(0,base+4);ctx.closePath();ctx.fill();}
+  /* drifting clouds */
+  ctx.fillStyle='rgba(255,255,255,0.88)';
+  for(let i=0;i<14;i++){const cz=((i*173+G.pz*0.55)%1500)-100,cx=(hash(i*7)*W+G.bank*-60+W)%W,cy=44+hash(i*13)*190,s=0.5+cz/1500;
+    ctx.beginPath();ctx.ellipse(cx,cy,58*s+18,17*s+6,0,0,TAU);ctx.ellipse(cx+34*s,cy+5,40*s+12,13*s+5,0,0,TAU);
+    ctx.ellipse(cx-36*s,cy+6,38*s+10,12*s+5,0,0,TAU);ctx.fill();}
+}
+function riverX(z){return Math.sin(z*0.0016)*38;}
+function drawGround(R){const step=42,start=Math.floor(G.pz/step)*step;
+  ctx.fillStyle=R.field[1];ctx.fillRect(0,HORIZON+18,W,H-HORIZON);
+  for(let z=start+step*30;z>=start-step;z-=step){
+    const a=project(-340,z,0),b=project(340,z,0),c=project(340,z+step,0),d=project(-340,z+step,0);
+    if(a.rz<-60)continue;
+    poly([a,b,c,d],R.field[Math.abs(Math.floor(z/step))%4]);
+    /* river ribbon */
+    const r0=riverX(z),r1=riverX(z+step),hw=30;
+    poly([project(r0-hw,z,0),project(r0+hw,z,0),project(r1+hw,z+step,0),project(r1-hw,z+step,0)],
+      Math.floor(z/step)%2?'#3f9fd8':'#3593cf');
+    /* towpath / rail line on the east bank */
+    poly([project(60,z,0),project(68,z,0),project(68,z+step,0),project(60,z+step,0)],'#8a6f4d');
+    /* field hedges */
+    if(Math.floor(z/step)%3===0)poly([project(-340,z,0),project(-70,z,0),project(-70,z+3,0),project(-340,z+3,0)],'rgba(30,80,40,0.5)');
+  }
+  /* houses, trees, lighthouse: deterministic per segment */
+  for(let z=start+step*20;z>=start;z-=step){const seg=Math.floor(z/step),p0=project(0,z,0);
+    if(p0.rz<4||p0.rz>950)continue;
+    for(let k=0;k<3;k++){const h=hash(seg*10+k*3.7);if(h<0.34)continue;
+      const side=k%2?1:-1,x=side*(105+h*150)+(k===2?riverX(z)*0.4:0);
+      if(Math.abs(x-riverX(z))<44)continue;
+      const base=project(x,z+h*30,0),s=base.s;
+      if(h>0.72){/* house */
+        const w=26*s*2.1,hh=15*s*2.1;
+        ctx.fillStyle=['#f4e3c2','#eec9a8','#dfe9f2','#f2d7d7'][seg%4];
+        ctx.fillRect(base.x-w/2,base.y-hh,w,hh);
+        ctx.fillStyle=['#b5533c','#8c4a63','#3f6d8e','#a86a35'][seg%4];
+        ctx.beginPath();ctx.moveTo(base.x-w/2-4*s,base.y-hh);ctx.lineTo(base.x,base.y-hh-11*s*2.1);
+        ctx.lineTo(base.x+w/2+4*s,base.y-hh);ctx.closePath();ctx.fill();
+        ctx.fillStyle='rgba(255,214,120,0.95)';ctx.fillRect(base.x-w*0.28,base.y-hh*0.62,w*0.2,hh*0.34);
+        ctx.fillRect(base.x+w*0.1,base.y-hh*0.62,w*0.2,hh*0.34);
+      }else{/* tree */
+        ctx.fillStyle='#6b4a2f';ctx.fillRect(base.x-2*s,base.y-9*s*2.1,4*s,9*s*2.1);
+        ctx.fillStyle=h>0.5?'#2f7d46':'#3c9155';ctx.beginPath();
+        ctx.arc(base.x,base.y-15*s*2.1,10*s*2.1,0,TAU);ctx.arc(base.x-8*s*2.1,base.y-10*s*2.1,7*s*2.1,0,TAU);
+        ctx.arc(base.x+8*s*2.1,base.y-10*s*2.1,7*s*2.1,0,TAU);ctx.fill();}
+    }
+    if(seg%37===0){const base=project(riverX(z)-58,z,0),s=base.s,w=13*s*2.1,hh=44*s*2.1;
+      ctx.fillStyle='#f6f2e8';ctx.fillRect(base.x-w/2,base.y-hh,w,hh);
+      ctx.fillStyle='#c94f42';ctx.fillRect(base.x-w/2,base.y-hh*0.72,w,hh*0.16);ctx.fillRect(base.x-w/2,base.y-hh*0.36,w,hh*0.16);
+      ctx.fillStyle='#ffd166';ctx.beginPath();ctx.arc(base.x,base.y-hh-4*s,6*s*2.1,0,TAU);ctx.fill();}
+  }
+}
+function drawTarget(){const tg=G.target;if(!tg)return;const p=project(tg.x,tg.z,0);if(p.rz<2||p.rz>980)return;
+  const s=clamp(p.s*1.05,0.35,3.2);
+  /* accuracy rings on the ground + diamond marker (shape, not colour alone) */
+  for(const[r,col]of[[65,'rgba(255,209,102,0.30)'],[38,'rgba(140,232,195,0.35)'],[20,'rgba(255,255,255,0.4)'],[9,'rgba(255,209,102,0.65)']]){
+    ctx.strokeStyle=col;ctx.lineWidth=Math.max(2,2.4*s);ctx.beginPath();
+    ctx.ellipse(p.x,p.y,r*s,r*s*0.34,0,0,TAU);ctx.stroke();}
+  if(tg.kind==='boat'){
+    ctx.fillStyle='#7a4a2b';ctx.beginPath();ctx.moveTo(p.x-30*s,p.y-4*s);ctx.lineTo(p.x+34*s,p.y-4*s);
+    ctx.lineTo(p.x+22*s,p.y+7*s);ctx.lineTo(p.x-20*s,p.y+7*s);ctx.closePath();ctx.fill();
+    ctx.fillStyle='#f4e3c2';ctx.fillRect(p.x-12*s,p.y-17*s,24*s,13*s);
+    ctx.fillStyle='#c94f42';ctx.beginPath();ctx.moveTo(p.x-14*s,p.y-17*s);ctx.lineTo(p.x,p.y-26*s);
+    ctx.lineTo(p.x+14*s,p.y-17*s);ctx.closePath();ctx.fill();
+    ctx.strokeStyle='#5b3a22';ctx.lineWidth=Math.max(2,2*s);ctx.beginPath();
+    ctx.moveTo(p.x+18*s,p.y-4*s);ctx.lineTo(p.x+18*s,p.y-34*s);ctx.stroke();
+    ctx.fillStyle='#ffd166';ctx.beginPath();ctx.moveTo(p.x+18*s,p.y-34*s);ctx.lineTo(p.x+32*s,p.y-29*s);
+    ctx.lineTo(p.x+18*s,p.y-24*s);ctx.closePath();ctx.fill();
+  }else{
+    ctx.fillStyle='#31597d';ctx.fillRect(p.x-44*s,p.y-15*s,88*s,14*s);
+    ctx.fillStyle='#e8b34b';ctx.fillRect(p.x-44*s,p.y-15*s,88*s,4*s);
+    ctx.fillStyle='#22303e';for(let i=0;i<5;i++)ctx.fillRect(p.x-38*s+i*17*s,p.y-10*s,11*s,7*s);
+    ctx.fillStyle='#1c2733';for(const dx of[-32,-12,12,32]){ctx.beginPath();ctx.arc(p.x+dx*s,p.y+1*s,5*s,0,TAU);ctx.fill();}
+    ctx.fillStyle='rgba(255,255,255,0.75)';for(let i=0;i<3;i++){ctx.beginPath();
+      ctx.arc(p.x-48*s-i*9*s,p.y-20*s-i*5*s,(5+i*2.4)*s,0,TAU);ctx.fill();}
+  }
+  /* bobbing diamond beacon + label */
+  const by=p.y-58*s-Math.sin(G.t*3)*5;
+  ctx.fillStyle='#ffd166';ctx.strokeStyle='#7a4a00';ctx.lineWidth=2;ctx.beginPath();
+  ctx.moveTo(p.x,by-15);ctx.lineTo(p.x+11,by);ctx.lineTo(p.x,by+15);ctx.lineTo(p.x-11,by);ctx.closePath();ctx.fill();ctx.stroke();
+  text('◆ '+(tg.kind==='boat'?'MAIL BOAT':'MAIL TRAIN')+'  '+Math.max(0,Math.round(tg.z-G.pz))+' m',
+    p.x,by-30,17,'#ffffff','center',true);
+}
+function drawRing(){const rg=G.ring;if(!rg)return;const p=project(rg.x,rg.z,rg.alt);if(p.rz<4||p.rz>980)return;
+  const r=clamp(17*p.s,16,88);ctx.strokeStyle='rgba(255,255,255,0.95)';ctx.lineWidth=Math.max(3,5*p.s);
+  ctx.beginPath();ctx.arc(p.x,p.y,r,0,TAU);ctx.stroke();
+  ctx.strokeStyle='rgba(120,210,255,0.8)';ctx.lineWidth=Math.max(2,2.4*p.s);
+  ctx.beginPath();ctx.arc(p.x,p.y,r*0.82,0,TAU);ctx.stroke();
+  text('○ energy',p.x,p.y+r+16,15,'#eaf7ff','center',true);}
+function drawParcel(){const pc=G.parcel;if(!pc)return;const p=project(pc.x,pc.z,pc.alt);const s=clamp(p.s*2.1,0.45,2.6);
+  /* landing shadow: a cross, so the fall point reads without colour */
+  const g=project(pc.x,pc.z,0);ctx.strokeStyle='rgba(20,40,20,0.75)';ctx.lineWidth=3;
+  ctx.beginPath();ctx.moveTo(g.x-11,g.y-4);ctx.lineTo(g.x+11,g.y+4);ctx.moveTo(g.x+11,g.y-4);ctx.lineTo(g.x-11,g.y+4);ctx.stroke();
+  ctx.save();ctx.translate(p.x,p.y);ctx.rotate(Math.sin(G.t*6)*0.25);
+  ctx.fillStyle='#c98d4e';ctx.fillRect(-13*s,-10*s,26*s,20*s);
+  ctx.strokeStyle='#7a4a22';ctx.lineWidth=2;ctx.strokeRect(-13*s,-10*s,26*s,20*s);
+  ctx.beginPath();ctx.moveTo(-13*s,0);ctx.lineTo(13*s,0);ctx.moveTo(0,-10*s);ctx.lineTo(0,10*s);ctx.stroke();
+  ctx.fillStyle='#fff';ctx.fillRect(2*s,-8*s,9*s,7*s);ctx.restore();}
+function drawPlane(){const bob=Math.sin(G.t*2.2)*5,cx=W/2+G.bank*46,cy=468+bob-G.pitch*36;
+  /* paper trail */
+  ctx.strokeStyle='rgba(255,255,255,0.55)';ctx.lineWidth=3;ctx.beginPath();
+  G.trail.forEach((t,i)=>{const p=project(t.x,t.z,t.alt);const y=Math.min(p.y,cy+90);
+    if(i===0)ctx.moveTo(cx,cy+16);else ctx.lineTo(lerp(cx,p.x,0.55),lerp(cy+16,y,0.55));});ctx.stroke();
+  ctx.save();ctx.translate(cx,cy);ctx.rotate(G.bank*0.62);ctx.scale(1,1-G.pitch*0.16);
+  /* shadow blob */
+  ctx.fillStyle='rgba(20,50,30,0.28)';ctx.beginPath();ctx.ellipse(6,118-G.alt*0.35,86,15,0,0,TAU);ctx.fill();
+  /* folded paper plane, chase view: two swept wings, keel, red airmail stripe, parcel underneath */
+  const wing=(pts,col)=>{ctx.fillStyle=col;ctx.beginPath();ctx.moveTo(pts[0][0],pts[0][1]);
+    for(let i=1;i<pts.length;i++)ctx.lineTo(pts[i][0],pts[i][1]);ctx.closePath();ctx.fill();
+    ctx.strokeStyle='rgba(90,110,140,0.65)';ctx.lineWidth=2;ctx.stroke();};
+  wing([[0,-64],[-168,44],[-38,26],[0,8]],'#ffffff');
+  wing([[0,-64],[168,44],[38,26],[0,8]],'#e9f1f8');
+  wing([[0,-64],[-38,26],[0,58],[0,8]],'#d7e5f2');
+  wing([[0,-64],[38,26],[0,58],[0,8]],'#c3d6ea');
+  ctx.strokeStyle='#c94f42';ctx.lineWidth=7;ctx.beginPath();ctx.moveTo(-96,16);ctx.lineTo(-30,-16);ctx.stroke();
+  ctx.strokeStyle='#31597d';ctx.beginPath();ctx.moveTo(96,16);ctx.lineTo(30,-16);ctx.stroke();
+  /* lit instrument dots on the keel */
+  for(let i=0;i<3;i++){ctx.fillStyle=['#ffd166','#8ce8c3','#7fd4ff'][i];
+    ctx.beginPath();ctx.arc(-13+i*13,34,4.4,0,TAU);ctx.fill();}
+  if(G.carrying){ctx.fillStyle='#c98d4e';ctx.fillRect(-21,52,42,30);
+    ctx.strokeStyle='#7a4a22';ctx.lineWidth=2.4;ctx.strokeRect(-21,52,42,30);
+    ctx.beginPath();ctx.moveTo(-21,67);ctx.lineTo(21,67);ctx.moveTo(0,52);ctx.lineTo(0,82);ctx.stroke();
+    ctx.fillStyle='#fff';rr(-34,84,68,24,6);ctx.fill();ctx.strokeStyle='#7a4a22';ctx.stroke();
+    text(G.weight.toFixed(1)+' kg',0,97,16,'#5b3a22','center',true);}
+  ctx.restore();
+  return{x:cx,y:cy};
+}
+function drawHUD(){const R=ROUTES[G.route];
+  /* top-left: route + score */
+  panel(18,16,330,86);text(R.name,36,40,19,'#bfe9ff','left',true);
+  text('SCORE '+G.score,36,70,27,'#ffd166','left',true);
+  text('◆ '+G.delivered+' delivered · parcel '+(Math.min(G.attempts+1,9))+'/9',36,94,16,'#ffffff');
+  /* top-right: lit flight instruments — altitude, speed, heading */
+  panel(W-356,16,338,112);
+  const inst=[['ALT',Math.max(0,Math.round(G.alt))+' m'],['SPD',Math.round(G.speed*3.6)+' km/h'],
+    ['HDG',String(Math.round(G.heading)).padStart(3,'0')+'°']];
+  inst.forEach((it,i)=>{const x=W-330+i*112;text(it[0],x,42,15,'#8fd4ff','left',true);
+    text(it[1],x,72,25,'#ffffff','left',true);});
+  /* artificial horizon */
+  const hx=W-92,hy=104;ctx.save();ctx.beginPath();ctx.arc(hx,hy,0.1,0,TAU);ctx.clip();ctx.restore();
+  ctx.strokeStyle='#8fd4ff';ctx.lineWidth=2;ctx.beginPath();ctx.arc(hx,hy,17,0,TAU);ctx.stroke();
+  ctx.save();ctx.beginPath();ctx.arc(hx,hy,16,0,TAU);ctx.clip();ctx.translate(hx,hy);ctx.rotate(-G.bank*0.7);
+  ctx.fillStyle='#3f9fd8';ctx.fillRect(-18,-18+G.pitch*12,36,18);
+  ctx.fillStyle='#69a95c';ctx.fillRect(-18,G.pitch*12,36,18);ctx.restore();
+  ctx.strokeStyle='#ffd166';ctx.beginPath();ctx.moveTo(hx-11,hy);ctx.lineTo(hx+11,hy);ctx.stroke();
+  /* energy bar with shape ticks */
+  text('ENERGY',W-330,106,14,'#8fd4ff','left',true);
+  rr(W-330,116,190,13,6);ctx.fillStyle='rgba(255,255,255,0.22)';ctx.fill();
+  rr(W-330,116,190*G.energy/100,13,6);ctx.fillStyle=G.energy<25?'#ff9d5c':'#8ce8c3';ctx.fill();
+  /* wind forecast panel: now + next gust, arrows and words */
+  panel(18,116,330,92);
+  const arrow=v=>v>0?'→→':'←←',word=v=>v>0?'east':'west';
+  text('WIND FORECAST',36,140,16,'#8fd4ff','left',true);
+  text('now  '+arrow(wind.now)+' '+word(wind.now)+' '+wind.strength+' m/s',36,166,20,'#ffffff','left',true);
+  text('next '+(wind.nextDir>0?'→':'←')+' '+word(wind.next)+' '+wind.nextStrength+' m/s in '+Math.max(0,Math.ceil(wind.nextIn))+'s',
+    36,194,18,'#ffd166','left',true);
+  /* parcel weight readout */
+  panel(W-356,142,338,66);
+  text(G.carrying?'PARCEL '+G.weight.toFixed(1)+' kg — '+(G.weight>2.2?'heavy: sinks fast':G.weight>1.3?'medium load':'light: floats far')
+    :'PARCEL AWAY — plane is light',W-330,166,17,'#ffffff','left',true);
+  text('X DROP · SPACE dive · arrows bank/climb',W-330,192,15,'#bfe9ff');
+  /* drop-window guide: predicted landing lead vs the moving target */
+  if(G.carrying&&G.target){const dist=G.target.z-G.pz,diff=dist-dropLead();
+    const msg=Math.abs(diff)<26?'◆ DROP NOW!':diff>0?'◆ drop in '+Math.round(diff)+' m':'◆ too late — circle back';
+    panel(W/2-170,58,340,40);text(msg,W/2,79,20,Math.abs(diff)<26?'#8ce8c3':'#ffd166','center',true);}
+  /* timer */
+  const mm=Math.floor(G.timeLeft/60),ss=String(Math.floor(G.timeLeft%60)).padStart(2,'0');
+  text(mm+':'+ss,W/2,44,30,G.timeLeft<30?'#ff9d5c':'#ffffff','center',true);
+  /* caption: visual twin of every sound cue */
+  if(G.captionT>0&&G.caption){const w=ctx.measureText(G.caption).width;
+    panel(W/2-330,H-64,660,44);text(G.caption,W/2,H-42,20,'#ffffff','center',true);}
+  if(G.paused){panel(W/2-220,300,440,90);text('PAUSED — press P',W/2,345,30,'#fff','center',true);}
+}
+function drawStart(){const R=ROUTES[0];drawSky(R);drawGround(R);
+  G.target={kind:'boat',z:G.pz+330,x:18,phase:1,span:46,speed:0.35,baseX:0};drawTarget();drawRing();drawPlane();
+  panel(240,86,800,470);
+  text('FOLDED POSTMAN',W/2,150,58,'#ffd166','center',true);
+  text('A paper-plane airmail flight over the river valley',W/2,196,22,'#bfe9ff','center');
+  const lines=['◆  Drop each parcel onto the moving mail boat or train — accuracy pays.',
+    '⚖  Parcel weight matters: heavy sinks fast and dives hard; light floats far.',
+    '→  Read the wind forecast: the next gust is announced before it hits.',
+    '○  Cloud rings only refill energy. They are not the score.',
+    '← → bank · ↑ climb · SPACE dive · X drop · P pause · M mute'];
+  lines.forEach((l,i)=>text(l,W/2,252+i*40,20,'#ffffff','center'));
+  text('ENTER — fly (keyboard + mouse)      1 — one-key mode (Space / touch only)',W/2,478,21,'#8ce8c3','center',true);
+  text('9 parcels · 3 routes · 4 minutes · best '+G.best,W/2,516,18,'#bfe9ff','center');
+}
+function drawEnd(){const R=ROUTES[2];drawSky(R);drawGround(R);drawPlane();
+  const grade=G.score>=5200?'S':G.score>=4000?'A':G.score>=2600?'B':G.score>=1400?'C':'D';
+  panel(320,110,640,470);
+  text('ROUTE COMPLETE',W/2,176,44,'#ffd166','center',true);
+  text('GRADE  '+grade,W/2,252,64,'#ffffff','center',true);
+  text('Score '+G.score+'   ·   ◆ '+G.delivered+' of 9 delivered',W/2,330,26,'#bfe9ff','center',true);
+  text('Best score '+G.best,W/2,376,21,'#ffffff','center');
+  text(G.delivered>=7?'The valley mail has never flown so true.':
+    G.delivered>=4?'A respectable round — mind the forecast and fly again.':
+    'The river kept a few parcels. Watch the weight tag and retry.',W/2,428,20,'#ffffff','center');
+  text('ENTER — fly the route again',W/2,500,23,'#8ce8c3','center',true);
+}
+function draw(){ctx.save();
+  if(G.shake>0)ctx.translate((rnd()*2-1)*9*G.shake,(rnd()*2-1)*7*G.shake);
+  if(G.mode==='start')drawStart();
+  else if(G.mode==='end')drawEnd();
+  else{const R=ROUTES[G.route];drawSky(R);drawGround(R);drawRing();drawTarget();drawParcel();drawPlane();drawHUD();}
+  for(const p of G.particles){ctx.globalAlpha=clamp(p.t,0,1);ctx.fillStyle=p.col;
+    ctx.fillRect(p.x-p.s/2,p.y-p.s/2,p.s,p.s*0.7);}
+  ctx.globalAlpha=1;
+  for(const f of G.floaters)text(f.text,f.x,f.y,f.big?34:22,'#ffd166','center',true);
+  if(G.flash>0){ctx.fillStyle='rgba(255,240,190,'+(G.flash*0.5)+')';ctx.fillRect(0,0,W,H);
+    text(G.flashText,W/2,210,52,'#7a4a00','center',true);}
+  ctx.restore();
+}
+let last=performance.now();
+function frame(now){const dt=Math.min(0.05,(now-last)/1000);last=now;update(dt);draw();requestAnimationFrame(frame);}
+requestAnimationFrame(frame);
+/* tiny test hook for headless checks (no network, no effect on play) */
+window.__foldedPostman={state:()=>({mode:G.mode,score:G.score,attempts:G.attempts,delivered:G.delivered,
+  alt:Math.round(G.alt),speed:Math.round(G.speed),weight:G.weight,carrying:G.carrying,
+  targetDist:G.target?Math.round(G.target.z-G.pz):null,lead:Math.round(dropLead())}),
+  start:()=>reset(true),drop:()=>dropParcel(),step:(dt)=>{update(dt||1/60);draw();}};
+</script>
+</body>
+</html>
