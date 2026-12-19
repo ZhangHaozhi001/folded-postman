@@ -66,7 +66,7 @@ function newWind(first){wind.dir=wind.nextDir;wind.strength=wind.nextStrength;wi
   wind.nextIn=first?11:9+rnd()*7;if(!first){caption('WIND SHIFT — gust '+(wind.dir>0?'→ east':'← west')+' '+wind.strength+' m/s');sfx.gust();}}
 function caption(s){G.caption=s;G.captionT=2.6;}
 function newTarget(){const kind=G.attempts%2===0?'boat':'train';
-  G.target={kind:kind,z:G.pz+640,x:0,phase:rnd()*TAU,span:kind==='boat'?14:10,speed:kind==='boat'?0.28:0.4,baseX:kind==='boat'?0:64};}
+  G.target={kind:kind,z:G.pz+640,x:0,phase:rnd()*TAU,span:kind==='boat'?14:4,speed:kind==='boat'?0.28:0.4,baseX:kind==='boat'?0:64};}
 function newRing(){G.ring={z:G.pz+420+rnd()*260,x:(rnd()*2-1)*55,alt:38+rnd()*55,passed:false};}
 function newParcel(){G.carrying=true;G.weight=Math.round((0.6+rnd()*2.6)*10)/10;}
 function reset(full){G.t=0;G.route=0;G.score=0;G.delivered=0;G.attempts=0;G.timeLeft=240;G.px=0;G.pz=0;G.alt=62;
@@ -134,10 +134,10 @@ function update(dt){if(G.mode==='play'&&G.paused)return;
   const climb=keys['arrowup']||keys['w'];
   let bankIn=(keys['arrowright']||keys['d']?1:0)-(keys['arrowleft']||keys['a']?1:0);
   if(G.oneKey&&G.target){const want=clamp((G.target.x-G.px)/60,-0.7,0.7);bankIn=clamp(want-G.bank,-1,1)*1.6;}
-  G.bank=lerp(G.bank,bankIn*0.85,1-Math.pow(0.0018,dt));
   let pitchIn=(climb?0.55:0)-(dive?0.8:0);
   if(G.oneKey&&!dive)pitchIn=0.42; /* one-key: hold to dive, release to climb */
   if(!G.oneKey&&G.t-mouse.at<3&&!climb&&!dive&&bankIn===0){bankIn=mouse.bank;pitchIn=mouse.pitch;}
+  G.bank=lerp(G.bank,bankIn*0.85,1-Math.pow(0.0018,dt));
   G.pitch=lerp(G.pitch,pitchIn,1-Math.pow(0.002,dt));
   /* weight physics: heavy parcel = faster sink, fiercer dive, lazier climb */
   const load=G.carrying?G.weight:0.2;
